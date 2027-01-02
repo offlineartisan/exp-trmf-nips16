@@ -3,6 +3,14 @@
 #include <cstddef>
 #include "trmf.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TRMF_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define TRMF_RESTRICT __restrict
+#else
+#define TRMF_RESTRICT
+#endif
+
 // print function {{{
 static void print_string_stdout(const char *s) { fputs(s,stdout); fflush(stdout); }
 static void print_null(const char *){}
@@ -56,6 +64,175 @@ class arr_base_IX: public function {
         const size_t &k;
         const double &lambdaI;
         const double &lambdaAR;
+        mutable std::vector<val_type> lag_val_rm_buf;
+
+        const val_type* transpose_lag_val(const dmat_t& lag_val, size_t L) const {
+            lag_val_rm_buf.resize(L * k);
+            val_type *dst = lag_val_rm_buf.data();
+            if(lag_val.is_colmajor()) {
+                const val_type *src = lag_val.data();
+                for(size_t t = 0; t < k; t++) {
+                    const val_type *col = src + t * L;
+                    for(size_t l = 0; l < L; l++) {
+                        dst[l * k + t] = col[l];
+                    }
+                }
+            } else {
+                for(size_t l = 0; l < L; l++) {
+                    val_type *row = dst + l * k;
+                    for(size_t t = 0; t < k; t++) {
+                        row[t] = lag_val.at(l, t);
+                    }
+                }
+            }
+            return dst;
+        }
+
+        static void apply_ar_block8(
+                size_t m, size_t k, size_t L, size_t midx, size_t tb, double lar,
+                const uint32_t * TRMF_RESTRICT lags,
+                const val_type * TRMF_RESTRICT lv_rm,
+                const val_type * TRMF_RESTRICT X_ptr,
+                val_type * TRMF_RESTRICT Y_ptr) {
+            for(size_t i = midx; i < m; i++) {
+                double res[8];
+                const val_type * TRMF_RESTRICT xi = X_ptr + i * k + tb;
+                for(size_t u = 0; u < 8; u++) {
+                    res[u] = xi[u];
+                }
+                for(size_t l = 0; l < L; l++) {
+                    const val_type * TRMF_RESTRICT xl = X_ptr + (i - lags[l]) * k + tb;
+                    const val_type * TRMF_RESTRICT lv = lv_rm + l * k + tb;
+                    for(size_t u = 0; u < 8; u++) {
+                        res[u] -= lv[u] * xl[u];
+                    }
+                }
+                val_type * TRMF_RESTRICT yi = Y_ptr + i * k + tb;
+                double scaled[8];
+                for(size_t u = 0; u < 8; u++) {
+                    scaled[u] = lar * res[u];
+                    yi[u] += scaled[u];
+                }
+                for(size_t l = 0; l < L; l++) {
+                    val_type * TRMF_RESTRICT yl = Y_ptr + (i - lags[l]) * k + tb;
+                    const val_type * TRMF_RESTRICT lv = lv_rm + l * k + tb;
+                    for(size_t u = 0; u < 8; u++) {
+                        yl[u] -= scaled[u] * lv[u];
+                    }
+                }
+            }
+        }
+
+        static void apply_ar_block_tail(
+                size_t m, size_t k, size_t L, size_t midx, size_t tb, size_t bw, double lar,
+                const uint32_t * TRMF_RESTRICT lags,
+                const val_type * TRMF_RESTRICT lv_rm,
+                const val_type * TRMF_RESTRICT X_ptr,
+                val_type * TRMF_RESTRICT Y_ptr) {
+            for(size_t i = midx; i < m; i++) {
+                double res[8];
+                const val_type * TRMF_RESTRICT xi = X_ptr + i * k + tb;
+                for(size_t u = 0; u < bw; u++) {
+                    res[u] = xi[u];
+                }
+                for(size_t l = 0; l < L; l++) {
+                    const val_type * TRMF_RESTRICT xl = X_ptr + (i - lags[l]) * k + tb;
+                    const val_type * TRMF_RESTRICT lv = lv_rm + l * k + tb;
+                    for(size_t u = 0; u < bw; u++) {
+                        res[u] -= lv[u] * xl[u];
+                    }
+                }
+                val_type * TRMF_RESTRICT yi = Y_ptr + i * k + tb;
+                double scaled[8];
+                for(size_t u = 0; u < bw; u++) {
+                    scaled[u] = lar * res[u];
+                    yi[u] += scaled[u];
+                }
+                for(size_t l = 0; l < L; l++) {
+                    val_type * TRMF_RESTRICT yl = Y_ptr + (i - lags[l]) * k + tb;
+                    const val_type * TRMF_RESTRICT lv = lv_rm + l * k + tb;
+                    for(size_t u = 0; u < bw; u++) {
+                        yl[u] -= scaled[u] * lv[u];
+                    }
+                }
+            }
+        }
+
+        static double eval_ar_row(
+                size_t i, size_t k, size_t L,
+                const uint32_t * TRMF_RESTRICT lags,
+                const val_type * TRMF_RESTRICT lv_rm,
+                const val_type * TRMF_RESTRICT W_ptr) {
+            double tmp_val = 0;
+            const val_type * TRMF_RESTRICT wi = W_ptr + i * k;
+            size_t tb = 0;
+            for(; tb + 8 <= k; tb += 8) {
+                double res[8];
+                for(size_t u = 0; u < 8; u++) {
+                    res[u] = wi[tb + u];
+                }
+                for(size_t l = 0; l < L; l++) {
+                    const val_type * TRMF_RESTRICT wl = W_ptr + (i - lags[l]) * k + tb;
+                    const val_type * TRMF_RESTRICT lv = lv_rm + l * k + tb;
+                    for(size_t u = 0; u < 8; u++) {
+                        res[u] -= lv[u] * wl[u];
+                    }
+                }
+                for(size_t u = 0; u < 8; u++) {
+                    tmp_val += res[u] * res[u];
+                }
+            }
+            if(tb < k) {
+                const size_t bw = k - tb;
+                double res[8];
+                for(size_t u = 0; u < bw; u++) {
+                    res[u] = wi[tb + u];
+                }
+                for(size_t l = 0; l < L; l++) {
+                    const val_type * TRMF_RESTRICT wl = W_ptr + (i - lags[l]) * k + tb;
+                    const val_type * TRMF_RESTRICT lv = lv_rm + l * k + tb;
+                    for(size_t u = 0; u < bw; u++) {
+                        res[u] -= lv[u] * wl[u];
+                    }
+                }
+                for(size_t u = 0; u < bw; u++) {
+                    tmp_val += res[u] * res[u];
+                }
+            }
+            return tmp_val;
+        }
+
+        void apply_ar_linear(const dmat_t& X, dmat_t& Y_out) const {
+            Y_out.assign(lambdaI, X);
+            if(prob->lag_set != NULL && lambdaAR > 0) {
+                const ivec_t& lag_set = *(prob->lag_set);
+                const dmat_t& lag_val = *(prob->lag_val);
+                const size_t L = lag_set.size();
+                if(L == 0) return;
+                const size_t midx = lag_set.back();
+                if(midx >= m) return;
+
+                const uint32_t *lags = lag_set.data();
+                const val_type *X_ptr = X.data();
+                val_type *Y_ptr = Y_out.data();
+                const val_type *lv_rm = transpose_lag_val(lag_val, L);
+                const double lar = lambdaAR;
+                const size_t nthreads = static_cast<size_t>(omp_get_max_threads());
+                const size_t chunk_k = (nthreads > 1 && k > 1) ? ((k + nthreads - 1) / nthreads) : k;
+
+#pragma omp parallel for schedule(static) if(nthreads > 1 && k > 1)
+                for(size_t tc = 0; tc < k; tc += chunk_k) {
+                    const size_t tc_end = (tc + chunk_k < k) ? (tc + chunk_k) : k;
+                    size_t tb = tc;
+                    for(; tb + 8 <= tc_end; tb += 8) {
+                        apply_ar_block8(m, k, L, midx, tb, lar, lags, lv_rm, X_ptr, Y_ptr);
+                    }
+                    if(tb < tc_end) {
+                        apply_ar_block_tail(m, k, L, midx, tb, tc_end - tb, lar, lags, lv_rm, X_ptr, Y_ptr);
+                    }
+                }
+            }
+        }
 
     public:
         arr_base_IX(const prob_t *prob, const param_t *param):
@@ -76,20 +253,16 @@ class arr_base_IX: public function {
             if(prob->lag_set != NULL && lambdaAR > 0) {
                 const ivec_t& lag_set = *(prob->lag_set);
                 const dmat_t& lag_val = *(prob->lag_val);
+                const size_t L = lag_set.size();
+                if(L == 0) return f;
                 size_t midx = lag_set.back(); // supposed to be the max index in lag_set
                 double AR_val = 0;
+                const uint32_t *lags = lag_set.data();
+                const val_type *W_ptr = W.data();
+                const val_type *lv_rm = transpose_lag_val(lag_val, L);
 #pragma omp parallel for reduction(+:AR_val)
                 for(size_t i = midx; i < m; i++) {
-                    double tmp_val = 0;
-                    for(size_t t = 0; t < k; t++) {
-                        double residual = W.at(i, t);
-                        for(size_t l = 0; l < lag_set.size(); l++) {
-                            size_t lag = lag_set[l];
-                            residual -= lag_val.at(l, t) * W.at(i - lag, t);
-                        }
-                        tmp_val += residual * residual;
-                    }
-                    AR_val += tmp_val;
+                    AR_val += eval_ar_row(i, k, L, lags, lv_rm, W_ptr);
                 }
                 f += 0.5 * lambdaAR * AR_val;
             }
@@ -99,53 +272,13 @@ class arr_base_IX: public function {
         void grad(void *w, void *g) {
             const dmat_t W(m, k, ROWMAJOR, (val_type*) w); // view constructor
             dmat_t G(m, k, ROWMAJOR, (val_type*) g);       // view constructor
-            G.assign(lambdaI, W);        // G <= lambdaI * W
-            if(prob->lag_set != NULL && lambdaAR > 0) {
-                const ivec_t& lag_set = *(prob->lag_set);
-                const dmat_t& lag_val = *(prob->lag_val);
-                size_t midx = lag_set.back(); // supposed to be the max index in lag_set
-#pragma omp parallel for
-                for(size_t t = 0; t < k; t++) {
-                    for(size_t i = midx; i < m; i++) {
-                        double residual = W.at(i, t);
-                        for(size_t l = 0; l < lag_set.size(); l++) {
-                            size_t lag = lag_set[l];
-                            residual -= lag_val.at(l, t) * W.at(i - lag, t);
-                        }
-                        G.at(i, t) += lambdaAR * residual;
-                        for(size_t l = 0; l < lag_set.size(); l++) {
-                            size_t lag = lag_set[l];
-                            G.at(i - lag, t) -= lambdaAR * residual * lag_val.at(l, t);
-                        }
-                    }
-                }
-            }
+            apply_ar_linear(W, G);
         }
 
         void Hv(void* s, void *Hs) {
             const dmat_t S(m, k, ROWMAJOR, (val_type*) s);   // view constructor
             dmat_t HS(m, k, ROWMAJOR, (val_type*) Hs);       // view constructor
-            HS.assign(lambdaI, S);               // HS <= lambdaI * S
-            if(prob->lag_set != NULL && lambdaAR > 0) {
-                const ivec_t& lag_set = *(prob->lag_set);
-                const dmat_t& lag_val = *(prob->lag_val);
-                size_t midx = lag_set.back();
-#pragma omp parallel for
-                for(size_t t = 0; t < k; t++) {
-                    for(size_t i = midx; i < m; i++) {
-                        double residual = S.at(i, t);
-                        for(size_t l = 0; l < lag_set.size(); l++) {
-                            size_t lag = lag_set[l];
-                            residual -= lag_val.at(l, t) * S.at(i - lag, t);
-                        }
-                        HS.at(i, t) += lambdaAR * residual;
-                        for(size_t l = 0; l < lag_set.size(); l++) {
-                            size_t lag = lag_set[l];
-                            HS.at(i - lag, t) -= lambdaAR * residual * lag_val.at(l, t);
-                        }
-                    }
-                }
-            }
+            apply_ar_linear(S, HS);
         }
 
 };
@@ -432,6 +565,8 @@ struct l2r_autoregressive_solver {
     size_t nr_threads;
     std::vector<dvec_t> univate_series_set;
     std::vector<dmat_t> Hessian_set;
+    std::vector<std::vector<double> > lag_mat_set;
+    std::vector<std::vector<double> > gram_set;
     bool done_init;
 
     l2r_autoregressive_solver(const dmat_t &T, const ivec_t &lag_set, val_type lambda):
@@ -439,6 +574,14 @@ struct l2r_autoregressive_solver {
         nr_threads = omp_get_max_threads();
         univate_series_set.resize(nr_threads, dvec_t(m));
         Hessian_set.resize(nr_threads, dmat_t(lag_set.size(), lag_set.size()));
+        const size_t lag_size = lag_set.size();
+        const size_t start = (lag_size > 0) ? lag_set.back() : 0;
+        const size_t n_eff = (m > start) ? (m - start) : 0;
+        if(lag_size >= 4 && n_eff > 0) {
+            const size_t ncols = lag_size + 1;
+            lag_mat_set.resize(nr_threads, std::vector<double>(n_eff * ncols));
+            gram_set.resize(nr_threads, std::vector<double>(ncols * ncols));
+        }
     }
 
     void init_prob() {
@@ -453,33 +596,76 @@ struct l2r_autoregressive_solver {
     }
 
     void solve(dmat_t& lag_val) {
+        const size_t lag_size = lag_set.size();
+        if(lag_size == 0) return;
         size_t start = lag_set.back();
         size_t end = m;
+        const size_t n_eff = (end > start) ? (end - start) : 0;
+        const bool use_blas_gram = (lag_size >= 4 && n_eff > 0);
+        const bool t_rowmajor = T.is_rowmajor();
+        const val_type *T_ptr = T.data();
 #pragma omp parallel for schedule(static)
         for(size_t t = 0; t < k; t++) {
             int tid = omp_get_thread_num(); // thread ID
             dvec_t& univate_series = univate_series_set[tid];
-            for(size_t i = 0; i < m; i++) {
-                univate_series.at(i) = T.at(i, t);
+            val_type *u_ptr = univate_series.data();
+            if(t_rowmajor) {
+                for(size_t i = 0; i < m; i++) {
+                    u_ptr[i] = T_ptr[i * k + t];
+                }
+            } else {
+                for(size_t i = 0; i < m; i++) {
+                    u_ptr[i] = T.at(i, t);
+                }
             }
             dvec_t y = lag_val.get_col(t);
             dmat_t& Hessian = Hessian_set[tid];
-            for(size_t i = 0; i < lag_set.size(); i++) {
-                size_t lag_i = lag_set[i];
-                y[i] = lagged_inner_product(univate_series, start, end, static_cast<size_t>(0), lag_i);
-                for(size_t j = i; j < lag_set.size(); j++) {
-                    size_t lag_j = lag_set[j];
-                    double Hij = lagged_inner_product(univate_series, start, end, lag_i, lag_j);
-                    Hessian.at(i, j) = Hij;
+            if(use_blas_gram) {
+                const size_t ncols = lag_size + 1;
+                double *A = lag_mat_set[tid].data();
+                double *G = gram_set[tid].data();
+                for(size_t i = 0; i < lag_size; i++) {
+                    const val_type *src = u_ptr + (start - lag_set[i]);
+                    double *dst = A + i * n_eff;
+                    for(size_t r = 0; r < n_eff; r++) {
+                        dst[r] = static_cast<double>(src[r]);
+                    }
+                }
+                {
+                    const val_type *src = u_ptr + start;
+                    double *dst = A + lag_size * n_eff;
+                    for(size_t r = 0; r < n_eff; r++) {
+                        dst[r] = static_cast<double>(src[r]);
+                    }
+                }
+                dmat_x_dmat_colmajor(1.0, A, true, A, false, 0.0, G, ncols, ncols, n_eff);
+                for(size_t i = 0; i < lag_size; i++) {
+                    y[i] = static_cast<val_type>(G[lag_size * ncols + i]);
+                    for(size_t j = i; j < lag_size; j++) {
+                        val_type Hij = static_cast<val_type>(G[j * ncols + i]);
+                        Hessian.at(i, j) = Hij;
+                        Hessian.at(j, i) = Hij;
+                    }
+                    Hessian.at(i, i) += lambda;
+                }
+            } else {
+                for(size_t i = 0; i < lag_size; i++) {
+                    size_t lag_i = lag_set[i];
+                    y[i] = lagged_inner_product(univate_series, start, end, static_cast<size_t>(0), lag_i);
+                    for(size_t j = i; j < lag_size; j++) {
+                        size_t lag_j = lag_set[j];
+                        double Hij = lagged_inner_product(univate_series, start, end, lag_i, lag_j);
+                        Hessian.at(i, j) = Hij;
+                    }
+                }
+                for(size_t i = 0; i < lag_size; i++) {
+                    for(size_t j = 0; j < i; j++) {
+                        Hessian.at(i, j) = Hessian.at(j, i);
+                    }
+                    Hessian.at(i, i) += lambda;
                 }
             }
-            for(size_t i = 0; i < lag_set.size(); i++) {
-                for(size_t j = 0; j < i; j++) {
-                    Hessian.at(i, j) = Hessian.at(j, i);
-                }
-                Hessian.at(i, i) += lambda;
-            }
-            ls_solve_chol(Hessian.data(), y.data(), lag_set.size());
+            ls_solve_chol(Hessian.data(), y.data(), lag_size);
         }
     }
 
